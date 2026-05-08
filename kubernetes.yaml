@@ -1,0 +1,72 @@
+# This K8s manifest ONLY forwards external traffic to the webhook deployer.
+# The deployer itself runs via docker-compose on another host (or the same
+# bare-metal node). Update the socat target IP below to point to wherever
+# the deployer container is reachable.
+#
+# Replace DEPLOYER_HOST_IP with the IP of the server running docker-compose.
+# Example: 192.168.178.50
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: webhook-deployer
+---
+# 1) Forwarding pod — proxies K8s Service traffic to the docker-compose host
+apiVersion: v1
+kind: Pod
+metadata:
+  name: webhook-deployer-forward
+  namespace: webhook-deployer
+  labels:
+    app: webhook-deployer
+spec:
+  containers:
+    - name: forward
+      image: alpine/socat
+      command:
+        - socat
+        - TCP-LISTEN:8080,fork,reuseaddr
+        - TCP:DEPLOYER_HOST_IP:8080
+      ports:
+        - containerPort: 8080
+---
+# 2) Service pointing to the forwarding pod
+apiVersion: v1
+kind: Service
+metadata:
+  name: webhook-deployer-service
+  namespace: webhook-deployer
+spec:
+  selector:
+    app: webhook-deployer
+  ports:
+    - name: http
+      port: 80
+      targetPort: 8080
+      protocol: TCP
+---
+# 3) Ingress exposing the service externally with TLS
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: webhook-deployer-ingress
+  namespace: webhook-deployer
+  annotations:
+    cert-manager.io/cluster-issuer: "letsencrypt"
+spec:
+  ingressClassName: nginx
+  tls:
+    - hosts:
+        - github-webhook.viertel-it.de
+      secretName: tls.webhook-deployer
+  rules:
+    - host: github-webhook.viertel-it.de
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: webhook-deployer-service
+                port:
+                  number: 80

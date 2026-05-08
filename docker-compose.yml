@@ -1,0 +1,35 @@
+services:
+  webhook-deployer:
+    build: .
+    image: webhook-deployer:latest
+    container_name: webhook-deployer
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    volumes:
+      # Your config file
+      - ./config.yaml:/config/config.yaml:ro
+
+      # Status persistence (survives restarts)
+      - webhook-deployer-data:/data
+
+      # Docker socket + binaries from the host so we can run docker commands
+      # without installing heavy packages inside the image.
+      - /var/run/docker.sock:/var/run/docker.sock
+      - /usr/bin/docker:/usr/bin/docker
+      - /usr/libexec/docker/cli-plugins/docker-compose:/usr/libexec/docker/cli-plugins/docker-compose
+
+      # Mount the deployment directories that contain your cloned repos.
+      # Add one line per repo path from your config.yaml.
+      - /deployments:/deployments
+
+      # If you want the deployer to update itself, also mount its own repo:
+      # - /opt/webhook-deployer:/opt/webhook-deployer
+
+    # If your repo files on the host are owned by e.g. UID 1000, uncomment:
+    # user: "1000:1000"
+    # group_add:
+    #   - "999"   # host docker group so the socket is accessible without root
+
+volumes:
+  webhook-deployer-data:

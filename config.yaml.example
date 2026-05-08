@@ -1,0 +1,21 @@
+repos:
+  - name: my-app
+    repo: myuser/my-app
+    branch: main
+    path: /deployments/my-app
+    command: docker compose up -d --build
+    # webhook_secret: "ghp_xxxxxxxxxxxxxxxxxxxx"  # optional but recommended
+    # sudo: false  # set true only if running the script bare-metal and docker needs sudo
+
+  - name: blog
+    repo: myuser/blog
+    branch: master
+    path: /deployments/blog
+    command: docker compose restart
+
+  # Self-update example (if the deployer's own repo lives on this server):
+  # - name: webhook-deployer
+  #   repo: myuser/webhook-deployer
+  #   branch: main
+  #   path: /opt/webhook-deployer
+  #   command: docker compose up -d --build
