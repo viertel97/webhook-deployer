@@ -19,6 +19,7 @@ COPY deployer.py .
 USER root
 
 RUN mkdir -p /config && touch /config/config.yaml && mkdir -p /data
+RUN git config --global --add safe.directory '*'
 
 EXPOSE 8080
 
