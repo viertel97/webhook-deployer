@@ -22,6 +22,7 @@ services:
       # Mount the deployment directories that contain your cloned repos.
       # Add one line per repo path from your config.yaml.
       - /deployments:/deployments
+      - /home/pi/projects:/home/pi/projects
 
       # If you want the deployer to update itself, also mount its own repo:
       # - /opt/webhook-deployer:/opt/webhook-deployer
