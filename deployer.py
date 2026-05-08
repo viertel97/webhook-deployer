@@ -10,6 +10,7 @@ import argparse
 import hmac
 import hashlib
 import json
+import logging
 import os
 import queue
 import subprocess
@@ -22,6 +23,13 @@ from typing import Optional
 from urllib.parse import urlparse
 
 import yaml
+
+logging.basicConfig(
+    level=logging.DEBUG,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+    datefmt="%Y-%m-%dT%H:%M:%S",
+)
+log = logging.getLogger("deployer")
 
 
 # ---------------------------------------------------------------------------
@@ -194,76 +202,72 @@ class DeployWorker(threading.Thread):
         self.q = q
 
     def run(self):
+        log.info("Deploy worker thread started (tid=%d)", threading.get_ident())
         while True:
             cfg: RepoConfig = self.q.get()
+            log.debug("Worker picked up job for '%s' from queue", cfg.name)
             try:
                 self._deploy(cfg)
             except Exception as exc:
                 err = f"Unhandled exception: {exc}"
-                print(f"[ERROR] {cfg.name}: {err}")
+                log.exception("Unhandled error deploying '%s'", cfg.name)
                 self.tracker.finish(cfg.name, False, err)
             finally:
                 self.q.task_done()
 
     def _run_cmd(self, desc: str, command: list[str], cwd: Optional[str] = None):
-        """Run a command, return (ok, stdout, stderr)."""
-        print(f"[DEPLOY] {desc}: {' '.join(command)}")
+        log.info("Running %s: %s (cwd=%s)", desc, " ".join(command), cwd or ".")
         result = subprocess.run(
             command,
             capture_output=True,
             text=True,
             cwd=cwd,
         )
+        stdout = result.stdout.strip()
+        stderr = result.stderr.strip()
+        log.debug("%s exit_code=%d", desc, result.returncode)
+        if stdout:
+            for line in stdout.splitlines():
+                log.debug("  stdout: %s", line)
+        if stderr:
+            for line in stderr.splitlines():
+                log.debug("  stderr: %s", line)
         if result.returncode != 0:
-            print(f"[DEPLOY] {desc} failed: {result.stderr.strip()}")
+            log.error("%s FAILED (exit %d): %s", desc, result.returncode, stderr[:500])
             return False, result.stdout, result.stderr
-        out = result.stdout.strip()
-        if out:
-            print(f"[DEPLOY] {desc} ok: {out[:200]}")
-        else:
-            print(f"[DEPLOY] {desc} ok")
+        log.info("%s OK", desc)
         return True, result.stdout, result.stderr
 
     def _deploy(self, cfg: RepoConfig):
-        print(f"[DEPLOY] {'='*50}")
-        print(f"[DEPLOY] Starting '{cfg.name}' ({cfg.repo} @ {cfg.branch})")
-        print(f"[DEPLOY] Path: {cfg.path}")
+        log.info("=" * 60)
+        log.info("DEPLOY START  name='%s'  repo=%s  branch=%s", cfg.name, cfg.repo, cfg.branch)
+        log.info("DEPLOY path=%s  sudo=%s  command=%s", cfg.path, cfg.sudo, cfg.command)
         self.tracker.start(cfg.name, cfg.repo, cfg.branch)
 
-        # Ensure path exists
         if not Path(cfg.path).exists():
-            self.tracker.finish(
-                cfg.name, False,
-                f"Path does not exist: {cfg.path}"
-            )
+            log.error("DEPLOY ABORT  path does not exist: %s", cfg.path)
+            self.tracker.finish(cfg.name, False, f"Path does not exist: {cfg.path}")
             return
 
-        # 1. git pull
-        ok, _, err = self._run_cmd(
-            "git pull",
-            ["git", "-C", cfg.path, "pull"],
-        )
+        ok, _, err = self._run_cmd("git pull", ["git", "-C", cfg.path, "pull"])
         if not ok:
+            log.error("DEPLOY FAILED  git pull error for '%s'", cfg.name)
             self.tracker.finish(cfg.name, False, f"git pull failed: {err}")
             return
 
-        # 2. Run user command
         shell_cmd = cfg.command
         if cfg.sudo:
             shell_cmd = f"sudo -n {shell_cmd}"
-            print(f"[DEPLOY] Using sudo wrapper")
+            log.info("sudo wrapper applied")
 
-        print(f"[DEPLOY] Running command: {shell_cmd}")
-        ok, _, err = self._run_cmd(
-            "deploy command",
-            ["sh", "-c", shell_cmd],
-            cwd=cfg.path,
-        )
+        ok, _, err = self._run_cmd("deploy command", ["sh", "-c", shell_cmd], cwd=cfg.path)
         if not ok:
+            log.error("DEPLOY FAILED  command error for '%s'", cfg.name)
             self.tracker.finish(cfg.name, False, f"Command failed: {err}")
             return
 
-        print(f"[DEPLOY] '{cfg.name}' finished successfully")
+        log.info("DEPLOY SUCCESS  name='%s'", cfg.name)
+        log.info("=" * 60)
         self.tracker.finish(cfg.name, True)
 
 
@@ -278,8 +282,7 @@ class WebhookHandler(BaseHTTPRequestHandler):
     deploy_queue: queue.Queue
 
     def log_message(self, fmt, *args):
-        # Custom minimal logging
-        print(f"[HTTP] {self.address_string()} - {fmt % args}")
+        log.info("HTTP %s - %s", self.address_string(), fmt % args)
 
     # -- helpers ----------------------------------------------------------
 
@@ -466,7 +469,10 @@ th {{
 
     def _handle_webhook(self):
         content_len = int(self.headers.get("Content-Length", 0))
+        log.info("WEBHOOK received  content_length=%d  from=%s", content_len, self.address_string())
+
         if content_len == 0:
+            log.warning("WEBHOOK rejected: empty body")
             self._json(400, {"error": "empty body"})
             return
 
@@ -474,20 +480,36 @@ th {{
         event = self.headers.get("X-GitHub-Event", "")
         delivery = self.headers.get("X-GitHub-Delivery", "unknown")
 
+        log.info("WEBHOOK delivery=%s  event=%s", delivery, event)
+        log.debug("WEBHOOK headers: %s", dict(self.headers))
+
         if event != "push":
+            log.info("WEBHOOK ignored: event='%s' is not 'push'", event)
             self._json(200, {"message": f"ignored event: {event}"})
             return
 
         try:
             data = json.loads(payload)
-        except json.JSONDecodeError:
+        except json.JSONDecodeError as exc:
+            log.error("WEBHOOK rejected: invalid JSON — %s", exc)
+            log.debug("WEBHOOK raw payload: %s", payload[:1000])
             self._json(400, {"error": "invalid json"})
             return
 
+        log.debug("WEBHOOK payload: %s", json.dumps(data, indent=2)[:2000])
+
         repo_full = data.get("repository", {}).get("full_name", "")
         ref = data.get("ref", "")
+        pusher = data.get("pusher", {}).get("name", "unknown")
+        head_commit = data.get("head_commit", {})
+        commit_msg = head_commit.get("message", "").splitlines()[0] if head_commit else ""
+        commit_id = head_commit.get("id", "")[:8] if head_commit else ""
+
+        log.info("WEBHOOK push  repo=%s  ref=%s  pusher=%s  commit=%s '%s'",
+                 repo_full, ref, pusher, commit_id, commit_msg)
 
         if not repo_full or not ref:
+            log.error("WEBHOOK rejected: missing repository ('%s') or ref ('%s')", repo_full, ref)
             self._json(400, {"error": "missing repository or ref"})
             return
 
@@ -495,17 +517,21 @@ th {{
         cfg = self.config.find(repo_full, branch)
 
         if not cfg:
+            log.info("WEBHOOK no match  repo=%s  branch=%s — known repos: %s",
+                     repo_full, branch,
+                     [(r.repo, r.branch) for r in self.config.repos])
             self._json(200, {"message": "no matching repo config"})
             return
 
-        # Signature verification (only when secret configured)
         if cfg.webhook_secret:
             if not self._verify_signature(payload, cfg.webhook_secret):
-                print(f"[WEBHOOK] delivery={delivery} INVALID SIGNATURE for {cfg.name}")
+                log.warning("WEBHOOK INVALID SIGNATURE  delivery=%s  name=%s", delivery, cfg.name)
                 self._json(401, {"error": "invalid signature"})
                 return
+            log.debug("WEBHOOK signature verified for '%s'", cfg.name)
 
-        print(f"[WEBHOOK] delivery={delivery} matched {cfg.name} ({cfg.repo}@{cfg.branch})")
+        log.info("WEBHOOK MATCHED  delivery=%s  name='%s'  repo=%s@%s — queueing deploy",
+                 delivery, cfg.name, cfg.repo, cfg.branch)
 
         self.deploy_queue.put(cfg)
         self._json(202, {
@@ -528,35 +554,45 @@ def main():
     parser.add_argument("--workers", type=int, default=2, help="Number of background deploy workers")
     args = parser.parse_args()
 
-    print(f"[INIT] Loading config from {args.config}")
-    cfg = ConfigManager(args.config)
-    print(f"[INIT] Watching {len(cfg.repos)} repo(s):")
-    for r in cfg.repos:
-        print(f"       - {r.name} ({r.repo}@{r.branch})")
+    log.info("=" * 60)
+    log.info("Webhook Deployer starting up")
+    log.info("PID=%d  workers=%d  port=%d", os.getpid(), args.workers, args.port)
+    log.info("Config: %s", args.config)
+    log.info("Data dir: %s", args.data_dir)
 
+    log.info("Loading config from %s", args.config)
+    cfg = ConfigManager(args.config)
+    log.info("Config loaded — watching %d repo(s):", len(cfg.repos))
+    for r in cfg.repos:
+        log.info("  repo='%s'  path=%s  branch=%s  sudo=%s", r.name, r.path, r.branch, r.sudo)
+        log.info("  command: %s", r.command)
+        log.info("  secret configured: %s", bool(r.webhook_secret))
+
+    log.info("Initialising status tracker at %s", args.data_dir)
     tracker = StatusTracker(args.data_dir)
     q: queue.Queue[RepoConfig] = queue.Queue()
 
     for i in range(args.workers):
         w = DeployWorker(tracker, q)
         w.start()
-        print(f"[INIT] Deploy worker {i+1}/{args.workers} started")
+        log.info("Deploy worker %d/%d started", i + 1, args.workers)
 
     WebhookHandler.config = cfg
     WebhookHandler.tracker = tracker
     WebhookHandler.deploy_queue = q
 
     server = HTTPServer(("0.0.0.0", args.port), WebhookHandler)
-    print(f"[INIT] Server listening on 0.0.0.0:{args.port}")
-    print(f"[INIT] Status page:  http://localhost:{args.port}/status")
-    print(f"[INIT] Health check: http://localhost:{args.port}/health")
-    print(f"[INIT] Webhook:      POST http://localhost:{args.port}/webhook")
-    print("[INIT] Ready.")
+    log.info("=" * 60)
+    log.info("READY — listening on 0.0.0.0:%d", args.port)
+    log.info("  Status:  http://localhost:%d/status", args.port)
+    log.info("  Health:  http://localhost:%d/health", args.port)
+    log.info("  Webhook: POST http://localhost:%d/webhook", args.port)
+    log.info("=" * 60)
 
     try:
         server.serve_forever()
     except KeyboardInterrupt:
-        print("\n[INIT] Caught interrupt, shutting down...")
+        log.info("Caught interrupt — shutting down")
         server.shutdown()
 
 

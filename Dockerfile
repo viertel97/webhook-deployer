@@ -18,7 +18,9 @@ COPY deployer.py .
 # directive in docker-compose.yml matching that UID.
 USER root
 
+RUN mkdir -p /config && touch /config/config.yaml && mkdir -p /data
+
 EXPOSE 8080
 
-ENTRYPOINT ["python", "deployer.py"]
+ENTRYPOINT ["python", "-u", "deployer.py"]
 CMD ["--config", "/config/config.yaml", "--data-dir", "/data"]
