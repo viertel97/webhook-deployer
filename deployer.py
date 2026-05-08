@@ -257,8 +257,11 @@ class DeployWorker(threading.Thread):
 
         shell_cmd = cfg.command
         if cfg.sudo:
-            shell_cmd = f"sudo -n {shell_cmd}"
-            log.info("sudo wrapper applied")
+            if os.getuid() == 0:
+                log.info("sudo=true but already root — skipping sudo wrapper")
+            else:
+                shell_cmd = f"sudo -n {shell_cmd}"
+                log.info("sudo wrapper applied")
 
         ok, _, err = self._run_cmd("deploy command", ["sh", "-c", shell_cmd], cwd=cfg.path)
         if not ok:
