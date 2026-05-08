@@ -20,7 +20,7 @@ from datetime import datetime, timezone
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from pathlib import Path
 from typing import Optional
-from urllib.parse import urlparse
+from urllib.parse import urlparse, parse_qs, unquote_plus
 
 import yaml
 
@@ -488,11 +488,25 @@ th {{
             self._json(200, {"message": f"ignored event: {event}"})
             return
 
+        content_type = self.headers.get("Content-Type", "")
+        log.debug("WEBHOOK content_type=%s", content_type)
+
+        json_bytes = payload
+        if "application/x-www-form-urlencoded" in content_type:
+            parsed = parse_qs(payload.decode("utf-8", errors="replace"))
+            if "payload" not in parsed:
+                log.error("WEBHOOK rejected: form-encoded body has no 'payload' field")
+                log.debug("WEBHOOK raw body: %s", payload[:500])
+                self._json(400, {"error": "missing payload field"})
+                return
+            json_bytes = parsed["payload"][0].encode()
+            log.debug("WEBHOOK decoded form-encoded payload (%d bytes)", len(json_bytes))
+
         try:
-            data = json.loads(payload)
+            data = json.loads(json_bytes)
         except json.JSONDecodeError as exc:
             log.error("WEBHOOK rejected: invalid JSON — %s", exc)
-            log.debug("WEBHOOK raw payload: %s", payload[:1000])
+            log.debug("WEBHOOK raw payload: %s", json_bytes[:1000])
             self._json(400, {"error": "invalid json"})
             return
 
