@@ -19,6 +19,9 @@ services:
       - /usr/bin/docker:/usr/bin/docker
       - /usr/libexec/docker/cli-plugins/docker-compose:/usr/libexec/docker/cli-plugins/docker-compose
 
+      # SSH key so git can pull private repos via SSH
+      - /home/pi/.ssh:/root/.ssh:ro
+
       # Mount the deployment directories that contain your cloned repos.
       # Add one line per repo path from your config.yaml.
       - /deployments:/deployments
